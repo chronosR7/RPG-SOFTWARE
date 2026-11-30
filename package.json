@@ -1,0 +1,32 @@
+{
+    "name": "cronicas-da-costa",
+    "version": "1.0.0",
+    "description": "Mesa virtual para a campanha Tesouro da Rainha Dragão",
+    "scripts": {
+        "test": "echo \"Error: no test specified\" && exit 1",
+        "dev": "node server.js",
+        "build": "vite build",
+        "preview": "node server.js --production",
+        "start": "node server.js --production"
+    },
+    "keywords": [],
+    "author": "",
+    "license": "ISC",
+    "type": "module",
+    "dependencies": {
+        "@fontsource/barlow-condensed": "^5.3.0",
+        "@fontsource/ibm-plex-sans": "^5.3.0",
+        "lucide-react": "^1.84.0",
+        "motion": "^14.14.0",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+        "ws": "^8.23.1"
+    },
+    "devDependencies": {
+        "@tailwindcss/vite": "^4.3.5",
+        "@vitejs/plugin-react": "^6.3.0",
+        "tailwindcss": "^4.3.5",
+        "vite": "^8.4.0"
+    },
+    "private": true
+}
