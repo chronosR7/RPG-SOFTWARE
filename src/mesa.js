@@ -552,52 +552,80 @@ function mountReliefMesh() {
       const texture = new THREE.Texture(mapArt);
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.needsUpdate = true;
+      // Derive broad, softened terrain forms from a small copy of the artwork.
+      // Classifying every full-resolution pixel made the previous relief jagged
+      // because painterly brush texture was mistaken for hills and rooftops.
       const sampler = document.createElement('canvas');
-      sampler.width = mapArt.naturalWidth;
-      sampler.height = mapArt.naturalHeight;
+      sampler.width = 192;
+      sampler.height = Math.round(192 * mapArt.naturalHeight / mapArt.naturalWidth);
       const context = sampler.getContext('2d', { willReadFrequently: true });
-      context.drawImage(mapArt, 0, 0);
+      context.drawImage(mapArt, 0, 0, sampler.width, sampler.height);
       const pixels = context.getImageData(0, 0, sampler.width, sampler.height).data;
-
-      const geometry = new THREE.PlaneGeometry(width, height, 448, Math.round(448 * height / width));
-      const vertices = geometry.attributes.position;
-      const uvs = geometry.attributes.uv;
-      for (let i = 0; i < vertices.count; i += 1) {
-        const u = uvs.getX(i);
-        const v = uvs.getY(i);
-        const px = Math.min(sampler.width - 1, Math.floor(u * (sampler.width - 1)));
-        const py = Math.min(sampler.height - 1, Math.floor((1 - v) * (sampler.height - 1)));
-        const offset = (py * sampler.width + px) * 4;
+      const heights = new Float32Array(sampler.width * sampler.height);
+      for (let i = 0; i < heights.length; i += 1) {
+        const offset = i * 4;
         const red = pixels[offset];
         const green = pixels[offset + 1];
         const blue = pixels[offset + 2];
         const brightness = (red + green + blue) / 3;
         const water = blue > red * 1.15 && green > red * 1.35 && blue > green * 1.04;
         const canopy = green > red * 1.07 && green > blue * 1.04;
-        const brownRoof = brightness < 158 && red > green * 1.11 && green > blue * 1.04;
-        const blueRoof = brightness < 166 && blue > red * 1.32 && blue > green * 1.08;
-        const stoneRoof = brightness < 140 && Math.max(red, green, blue) - Math.min(red, green, blue) < 34;
-        let elevation = 0.06;
-        if (water) elevation = -0.34;
-        else if (brownRoof) elevation = 1.65;
-        else if (blueRoof) elevation = 1.45;
-        else if (stoneRoof) elevation = 1.25;
-        else if (canopy) elevation = 0.24 + Math.min(0.72, (green - Math.max(red, blue)) / 115);
-        else if (brightness > 136 && red > green * 1.04 && green > blue * 1.04) elevation = 0.1;
-        elevation += Math.sin(px * 0.017) * Math.cos(py * 0.021) * 0.025;
-        vertices.setZ(i, elevation);
+        const warmRoof = brightness < 150 && red > green * 1.12 && green > blue * 1.04;
+        const coolRoof = brightness < 150 && blue > red * 1.3 && blue > green * 1.06;
+        heights[i] = water ? -0.12 : canopy ? 0.28 : (warmRoof || coolRoof) ? 0.62 : 0;
+      }
+      // A few gentle blur passes turn color boundaries into sloped terrain.
+      let softened = heights;
+      for (let pass = 0; pass < 4; pass += 1) {
+        const next = new Float32Array(softened.length);
+        for (let y = 0; y < sampler.height; y += 1) {
+          for (let x = 0; x < sampler.width; x += 1) {
+            let total = 0;
+            let weight = 0;
+            for (let dy = -1; dy <= 1; dy += 1) {
+              for (let dx = -1; dx <= 1; dx += 1) {
+                const sx = Math.max(0, Math.min(sampler.width - 1, x + dx));
+                const sy = Math.max(0, Math.min(sampler.height - 1, y + dy));
+                const w = dx === 0 && dy === 0 ? 4 : dx === 0 || dy === 0 ? 2 : 1;
+                total += softened[sy * sampler.width + sx] * w;
+                weight += w;
+              }
+            }
+            next[y * sampler.width + x] = total / weight;
+          }
+        }
+        softened = next;
+      }
+
+      const segmentsX = 288;
+      const geometry = new THREE.PlaneGeometry(width, height, segmentsX, Math.round(segmentsX * height / width));
+      const vertices = geometry.attributes.position;
+      const uvs = geometry.attributes.uv;
+      for (let i = 0; i < vertices.count; i += 1) {
+        const u = uvs.getX(i);
+        const v = uvs.getY(i);
+        const px = u * (sampler.width - 1);
+        const py = (1 - v) * (sampler.height - 1);
+        const x0 = Math.floor(px);
+        const y0 = Math.floor(py);
+        const x1 = Math.min(sampler.width - 1, x0 + 1);
+        const y1 = Math.min(sampler.height - 1, y0 + 1);
+        const tx = px - x0;
+        const ty = py - y0;
+        const top = softened[y0 * sampler.width + x0] * (1 - tx) + softened[y0 * sampler.width + x1] * tx;
+        const bottom = softened[y1 * sampler.width + x0] * (1 - tx) + softened[y1 * sampler.width + x1] * tx;
+        vertices.setZ(i, top * (1 - ty) + bottom * ty);
       }
       geometry.computeVertexNormals();
 
       const terrain = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ map: texture, roughness: 0.96, metalness: 0 }));
-      terrain.castShadow = true;
-      terrain.receiveShadow = true;
+      terrain.castShadow = false;
+      terrain.receiveShadow = false;
       scene.add(terrain);
       scene.add(new THREE.HemisphereLight(0xe5efdc, 0x392d20, 1.65));
       const sun = new THREE.DirectionalLight(0xffe1ac, 2.2);
       sun.position.set(-36, 42, 44);
-      sun.castShadow = true;
-      sun.shadow.mapSize.set(2048, 2048);
+      sun.castShadow = false;
       sun.shadow.camera.left = -56;
       sun.shadow.camera.right = 56;
       sun.shadow.camera.top = 42;
