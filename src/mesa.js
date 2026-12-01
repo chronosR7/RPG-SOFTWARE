@@ -540,6 +540,11 @@ function setZoom(next) { zoom = Math.max(1, Math.min(2.2, next)); applyWorldTran
 $('#zoomIn').addEventListener('click', () => setZoom(zoom + 0.15));
 $('#zoomOut').addEventListener('click', () => setZoom(zoom - 0.15));
 $('#fullscreenBtn').addEventListener('click', () => $('#mapCard').classList.toggle('expanded'));
+$('#reliefToggle')?.addEventListener('click', (event) => {
+  const enabled = viewport.classList.toggle('relief-mode');
+  event.currentTarget.classList.toggle('active', enabled);
+  event.currentTarget.setAttribute('aria-pressed', String(enabled));
+});
 $('#ambientSoundBtn').addEventListener('click', () => {
   if (!campaignMapState.ambience) return toast('O Mestre silenciou o ambiente');
   localSoundEnabled = !localSoundEnabled;
