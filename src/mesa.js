@@ -10,6 +10,7 @@ import dianaPortrait from '../assets/characters/portraits/diana.jpg';
 import sapolinoPortrait from '../assets/characters/portraits/sapolino.jpg';
 import soulrakPortrait from '../assets/characters/portraits/soulrak.jpg';
 import mestrePortrait from '../assets/characters/portraits/mestre.jpg';
+import * as THREE from 'three';
 import './mesa.css';
 
 const roster = {
@@ -528,6 +529,100 @@ $('#cycleHero').addEventListener('click', () => {
 
 if (!isMaster) $('#scenarioTools')?.remove();
 const mapWorld = $('#mapWorld');
+function mountReliefMesh() {
+  const canvas = $('#map3dCanvas');
+  const mapArt = $('.map-art');
+  if (!canvas || !mapArt) return;
+  const mount = () => {
+    try {
+      const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+      renderer.setClearColor(0x000000, 0);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+      const width = 100;
+      const height = width * mapArt.naturalHeight / mapArt.naturalWidth;
+      const scene = new THREE.Scene();
+      const camera = new THREE.OrthographicCamera(-width / 2, width / 2, height / 2, -height / 2, 0.1, 200);
+      camera.position.set(0, 0, 100);
+      camera.lookAt(0, 0, 0);
+
+      const texture = new THREE.Texture(mapArt);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.needsUpdate = true;
+      const sampler = document.createElement('canvas');
+      sampler.width = mapArt.naturalWidth;
+      sampler.height = mapArt.naturalHeight;
+      const context = sampler.getContext('2d', { willReadFrequently: true });
+      context.drawImage(mapArt, 0, 0);
+      const pixels = context.getImageData(0, 0, sampler.width, sampler.height).data;
+
+      const geometry = new THREE.PlaneGeometry(width, height, 448, Math.round(448 * height / width));
+      const vertices = geometry.attributes.position;
+      const uvs = geometry.attributes.uv;
+      for (let i = 0; i < vertices.count; i += 1) {
+        const u = uvs.getX(i);
+        const v = uvs.getY(i);
+        const px = Math.min(sampler.width - 1, Math.floor(u * (sampler.width - 1)));
+        const py = Math.min(sampler.height - 1, Math.floor((1 - v) * (sampler.height - 1)));
+        const offset = (py * sampler.width + px) * 4;
+        const red = pixels[offset];
+        const green = pixels[offset + 1];
+        const blue = pixels[offset + 2];
+        const brightness = (red + green + blue) / 3;
+        const copperGrid = red > green * 1.43 && green > blue * 1.18 && red > 90;
+        const water = blue > red * 1.07 && blue > green * 1.04;
+        const canopy = green > red * 1.07 && green > blue * 1.04;
+        const brownRoof = brightness < 128 && red > green * 1.12 && green > blue * 1.05;
+        const stoneRoof = brightness < 126 && Math.max(red, green, blue) - Math.min(red, green, blue) < 28;
+        let elevation = 0.06;
+        if (water) elevation = -0.34;
+        else if (copperGrid) elevation = 0.06;
+        else if (brownRoof) elevation = 1.65;
+        else if (stoneRoof) elevation = 1.25;
+        else if (canopy) elevation = 0.24 + Math.min(0.72, (green - Math.max(red, blue)) / 115);
+        else if (brightness > 136 && red > green * 1.04 && green > blue * 1.04) elevation = 0.1;
+        elevation += Math.sin(px * 0.017) * Math.cos(py * 0.021) * 0.025;
+        vertices.setZ(i, elevation);
+      }
+      geometry.computeVertexNormals();
+
+      const terrain = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ map: texture, roughness: 0.96, metalness: 0 }));
+      terrain.castShadow = true;
+      terrain.receiveShadow = true;
+      scene.add(terrain);
+      scene.add(new THREE.HemisphereLight(0xe5efdc, 0x392d20, 1.65));
+      const sun = new THREE.DirectionalLight(0xffe1ac, 2.2);
+      sun.position.set(-36, 42, 44);
+      sun.castShadow = true;
+      sun.shadow.mapSize.set(2048, 2048);
+      sun.shadow.camera.left = -56;
+      sun.shadow.camera.right = 56;
+      sun.shadow.camera.top = 42;
+      sun.shadow.camera.bottom = -42;
+      sun.shadow.bias = -0.00025;
+      sun.shadow.normalBias = 0.025;
+      scene.add(sun);
+
+      const render = () => {
+        const rect = viewport.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        renderer.setSize(rect.width, rect.height, false);
+        renderer.render(scene, camera);
+        viewport.classList.add('webgl-ready');
+      };
+      new ResizeObserver(render).observe(viewport);
+      render();
+    } catch (error) {
+      console.warn('Greenest 3D relief unavailable; showing the illustrated map.', error);
+    }
+  };
+  if (mapArt.complete && mapArt.naturalWidth) mount();
+  else mapArt.addEventListener('load', mount, { once: true });
+}
+mountReliefMesh();
 let zoom = 1;
 let panX = 0;
 let panY = 0;
