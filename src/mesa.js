@@ -10,7 +10,7 @@ import dianaPortrait from '../assets/characters/portraits/diana.jpg';
 import sapolinoPortrait from '../assets/characters/portraits/sapolino.jpg';
 import soulrakPortrait from '../assets/characters/portraits/soulrak.jpg';
 import mestrePortrait from '../assets/characters/portraits/mestre.jpg';
-import * as THREE from 'three';
+import { mountGreenestRelief } from './greenest-relief.js';
 import './mesa.css';
 
 const roster = {
@@ -529,140 +529,136 @@ $('#cycleHero').addEventListener('click', () => {
 
 if (!isMaster) $('#scenarioTools')?.remove();
 const mapWorld = $('#mapWorld');
-function mountReliefMesh() {
-  const canvas = $('#map3dCanvas');
-  const mapArt = $('.map-art');
-  if (!canvas || !mapArt) return;
-  const mount = () => {
-    try {
-      const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-      renderer.setClearColor(0x000000, 0);
-      renderer.outputColorSpace = THREE.SRGBColorSpace;
-      renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-
-      const width = 100;
-      const height = width * mapArt.naturalHeight / mapArt.naturalWidth;
-      const scene = new THREE.Scene();
-      const camera = new THREE.OrthographicCamera(-width / 2, width / 2, height / 2, -height / 2, 0.1, 200);
-      camera.position.set(0, 0, 100);
-      camera.lookAt(0, 0, 0);
-
-      const texture = new THREE.Texture(mapArt);
-      texture.colorSpace = THREE.SRGBColorSpace;
-      texture.needsUpdate = true;
-      // Derive broad, softened terrain forms from a small copy of the artwork.
-      // Classifying every full-resolution pixel made the previous relief jagged
-      // because painterly brush texture was mistaken for hills and rooftops.
-      const sampler = document.createElement('canvas');
-      sampler.width = 192;
-      sampler.height = Math.round(192 * mapArt.naturalHeight / mapArt.naturalWidth);
-      const context = sampler.getContext('2d', { willReadFrequently: true });
-      context.drawImage(mapArt, 0, 0, sampler.width, sampler.height);
-      const pixels = context.getImageData(0, 0, sampler.width, sampler.height).data;
-      const heights = new Float32Array(sampler.width * sampler.height);
-      for (let i = 0; i < heights.length; i += 1) {
-        const offset = i * 4;
-        const red = pixels[offset];
-        const green = pixels[offset + 1];
-        const blue = pixels[offset + 2];
-        const brightness = (red + green + blue) / 3;
-        const water = blue > red * 1.15 && green > red * 1.35 && blue > green * 1.04;
-        const canopy = green > red * 1.07 && green > blue * 1.04;
-        const warmRoof = brightness < 150 && red > green * 1.12 && green > blue * 1.04;
-        const coolRoof = brightness < 150 && blue > red * 1.3 && blue > green * 1.06;
-        heights[i] = water ? -0.12 : canopy ? 0.28 : (warmRoof || coolRoof) ? 0.62 : 0;
-      }
-      // A few gentle blur passes turn color boundaries into sloped terrain.
-      let softened = heights;
-      for (let pass = 0; pass < 4; pass += 1) {
-        const next = new Float32Array(softened.length);
-        for (let y = 0; y < sampler.height; y += 1) {
-          for (let x = 0; x < sampler.width; x += 1) {
-            let total = 0;
-            let weight = 0;
-            for (let dy = -1; dy <= 1; dy += 1) {
-              for (let dx = -1; dx <= 1; dx += 1) {
-                const sx = Math.max(0, Math.min(sampler.width - 1, x + dx));
-                const sy = Math.max(0, Math.min(sampler.height - 1, y + dy));
-                const w = dx === 0 && dy === 0 ? 4 : dx === 0 || dy === 0 ? 2 : 1;
-                total += softened[sy * sampler.width + sx] * w;
-                weight += w;
-              }
-            }
-            next[y * sampler.width + x] = total / weight;
-          }
-        }
-        softened = next;
-      }
-
-      const segmentsX = 288;
-      const geometry = new THREE.PlaneGeometry(width, height, segmentsX, Math.round(segmentsX * height / width));
-      const vertices = geometry.attributes.position;
-      const uvs = geometry.attributes.uv;
-      for (let i = 0; i < vertices.count; i += 1) {
-        const u = uvs.getX(i);
-        const v = uvs.getY(i);
-        const px = u * (sampler.width - 1);
-        const py = (1 - v) * (sampler.height - 1);
-        const x0 = Math.floor(px);
-        const y0 = Math.floor(py);
-        const x1 = Math.min(sampler.width - 1, x0 + 1);
-        const y1 = Math.min(sampler.height - 1, y0 + 1);
-        const tx = px - x0;
-        const ty = py - y0;
-        const top = softened[y0 * sampler.width + x0] * (1 - tx) + softened[y0 * sampler.width + x1] * tx;
-        const bottom = softened[y1 * sampler.width + x0] * (1 - tx) + softened[y1 * sampler.width + x1] * tx;
-        vertices.setZ(i, top * (1 - ty) + bottom * ty);
-      }
-      geometry.computeVertexNormals();
-
-      const terrain = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ map: texture, roughness: 0.96, metalness: 0 }));
-      terrain.castShadow = false;
-      terrain.receiveShadow = false;
-      scene.add(terrain);
-      scene.add(new THREE.HemisphereLight(0xe5efdc, 0x392d20, 1.65));
-      const sun = new THREE.DirectionalLight(0xffe1ac, 2.2);
-      sun.position.set(-36, 42, 44);
-      sun.castShadow = false;
-      sun.shadow.camera.left = -56;
-      sun.shadow.camera.right = 56;
-      sun.shadow.camera.top = 42;
-      sun.shadow.camera.bottom = -42;
-      sun.shadow.bias = -0.00025;
-      sun.shadow.normalBias = 0.025;
-      scene.add(sun);
-
-      const render = () => {
-        const rect = viewport.getBoundingClientRect();
-        if (!rect.width || !rect.height) return;
-        renderer.setSize(rect.width, rect.height, false);
-        renderer.render(scene, camera);
-        viewport.classList.add('webgl-ready');
-      };
-      new ResizeObserver(render).observe(viewport);
-      render();
-    } catch (error) {
-      console.warn('Greenest 3D relief unavailable; showing the illustrated map.', error);
-    }
-  };
-  if (mapArt.complete && mapArt.naturalWidth) mount();
-  else mapArt.addEventListener('load', mount, { once: true });
-}
-mountReliefMesh();
+const resizeRelief = mountGreenestRelief({ canvas: document.querySelector('#map3dCanvas'), mapArt: document.querySelector('.map-art'), mapWorld, viewport });
 let zoom = 1;
+let targetZoom = 1;
 let panX = 0;
 let panY = 0;
+let cameraPitch = 5;
+let targetPitch = 5;
+let cameraBearing = 0;
+let targetBearing = 0;
+let cameraFrame = 0;
+let orbitMode = false;
+function animateCamera() {
+  if (cameraFrame) return;
+  cameraFrame = requestAnimationFrame(() => {
+    cameraFrame = 0;
+    const bearingDelta = ((targetBearing - cameraBearing + 540) % 360) - 180;
+    zoom += (targetZoom - zoom) * 0.18;
+    cameraPitch += (targetPitch - cameraPitch) * 0.16;
+    cameraBearing += bearingDelta * 0.16;
+    if (Math.abs(targetZoom - zoom) < 0.001) zoom = targetZoom;
+    if (Math.abs(targetPitch - cameraPitch) < 0.02) cameraPitch = targetPitch;
+    if (Math.abs(bearingDelta) < 0.02) cameraBearing = targetBearing;
+    applyWorldTransform();
+    if (zoom !== targetZoom || cameraPitch !== targetPitch || cameraBearing !== targetBearing) animateCamera();
+  });
+}
 function applyWorldTransform() {
   mapWorld.style.setProperty('--map-scale', zoom);
   mapWorld.style.setProperty('--pan-x', `${panX}px`);
   mapWorld.style.setProperty('--pan-y', `${panY}px`);
+  mapWorld.style.setProperty('--camera-pitch', `${cameraPitch}deg`);
+  mapWorld.style.setProperty('--camera-bearing', `${cameraBearing}deg`);
 }
-function setZoom(next) { zoom = Math.max(1, Math.min(2.2, next)); applyWorldTransform(); }
-$('#zoomIn').addEventListener('click', () => setZoom(zoom + 0.15));
-$('#zoomOut').addEventListener('click', () => setZoom(zoom - 0.15));
-$('#fullscreenBtn').addEventListener('click', () => $('#mapCard').classList.toggle('expanded'));
+function createMapProjection() {
+  const quad = mapWorld.getBoxQuads?.()[0];
+  if (!quad) {
+    const rect = mapWorld.getBoundingClientRect();
+    return (x, y) => ({ x: (x - rect.left) / rect.width * 100, y: (y - rect.top) / rect.height * 100 });
+  }
+  const corners = [quad.p1, quad.p2, quad.p3, quad.p4];
+  const unit = [[0, 0], [1, 0], [1, 1], [0, 1]];
+  const equations = [];
+  for (let i = 0; i < 4; i += 1) {
+    const [u, v] = unit[i];
+    const { x, y } = corners[i];
+    equations.push([u, v, 1, 0, 0, 0, -u * x, -v * x, x]);
+    equations.push([0, 0, 0, u, v, 1, -u * y, -v * y, y]);
+  }
+  for (let column = 0; column < 8; column += 1) {
+    let pivot = column;
+    for (let row = column + 1; row < 8; row += 1) {
+      if (Math.abs(equations[row][column]) > Math.abs(equations[pivot][column])) pivot = row;
+    }
+    [equations[column], equations[pivot]] = [equations[pivot], equations[column]];
+    const divisor = equations[column][column];
+    if (Math.abs(divisor) < 1e-8) {
+      const rect = mapWorld.getBoundingClientRect();
+      return (x, y) => ({ x: (x - rect.left) / rect.width * 100, y: (y - rect.top) / rect.height * 100 });
+    }
+    for (let j = column; j <= 8; j += 1) equations[column][j] /= divisor;
+    for (let row = 0; row < 8; row += 1) {
+      if (row === column) continue;
+      const factor = equations[row][column];
+      for (let j = column; j <= 8; j += 1) equations[row][j] -= factor * equations[column][j];
+    }
+  }
+  const [a, b, c, d, e, f, g, h] = equations.map((row) => row[8]);
+  return (screenX, screenY) => {
+    const A = a - screenX * g;
+    const B = b - screenX * h;
+    const C = screenX - c;
+    const D = d - screenY * g;
+    const E = e - screenY * h;
+    const F = screenY - f;
+    const determinant = A * E - B * D;
+    if (Math.abs(determinant) < 1e-8) return { x: 50, y: 50 };
+    return { x: (C * E - B * F) / determinant * 100, y: (A * F - C * D) / determinant * 100 };
+  };
+}
+function setZoom(next) { targetZoom = Math.max(1, Math.min(2.2, next)); animateCamera(); }
+const mapCard = $('#mapCard');
+let expandedFallback = false;
+function isMapFullscreen() {
+  return document.fullscreenElement === mapCard || document.webkitFullscreenElement === mapCard;
+}
+function syncMapFullscreen() {
+  const expanded = isMapFullscreen() || expandedFallback;
+  mapCard.classList.toggle('expanded', expanded);
+  mapCard.classList.toggle('fullscreen-active', expanded);
+  const button = $('#fullscreenBtn');
+  button.title = expanded ? 'Sair da tela cheia' : 'Expandir mapa';
+  button.setAttribute('aria-label', button.title);
+  requestAnimationFrame(resizeRelief);
+}
+async function toggleMapFullscreen() {
+  if (isMapFullscreen()) {
+    if (document.exitFullscreen) await document.exitFullscreen();
+    else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+  } else if (expandedFallback) {
+    expandedFallback = false;
+    syncMapFullscreen();
+  } else if (mapCard.requestFullscreen) {
+    try {
+      await mapCard.requestFullscreen({ navigationUI: 'hide' });
+    } catch {
+      expandedFallback = true;
+      syncMapFullscreen();
+    }
+  } else {
+    expandedFallback = true;
+    syncMapFullscreen();
+  }
+}
+document.addEventListener('fullscreenchange', syncMapFullscreen);
+document.addEventListener('webkitfullscreenchange', syncMapFullscreen);
+$('#zoomIn').addEventListener('click', () => setZoom(targetZoom + 0.15));
+$('#zoomOut').addEventListener('click', () => setZoom(targetZoom - 0.15));
+$('#fullscreenBtn').addEventListener('click', toggleMapFullscreen);
+$('#compassReset').addEventListener('click', () => {
+  targetBearing = 0;
+  targetPitch = 5;
+  setZoom(1);
+  animateCamera();
+});
+$('#orbitToggle').addEventListener('click', (event) => {
+  orbitMode = !orbitMode;
+  event.currentTarget.classList.toggle('active', orbitMode);
+  event.currentTarget.setAttribute('aria-pressed', String(orbitMode));
+  toast(orbitMode ? 'Órbita ativada · arraste o mapa para girar' : 'Órbita desativada · arraste para mover');
+});
 $('#reliefToggle')?.addEventListener('click', (event) => {
   const enabled = viewport.classList.toggle('relief-mode');
   event.currentTarget.classList.toggle('active', enabled);
@@ -685,8 +681,8 @@ $$('.tool[data-action]').forEach((button) => button.addEventListener('click', ()
 }));
 mapWorld.addEventListener('click', (event) => {
   if (!isMaster || activeMapTool !== 'destroy' || event.target.closest('.pin,.scene-fire,.rubble-mark')) return;
-  const rect = mapWorld.getBoundingClientRect();
-  sendMapCommand({ action: 'destroy', x: (event.clientX - rect.left) / rect.width * 100, y: (event.clientY - rect.top) / rect.height * 100 });
+  const point = createMapProjection()(event.clientX, event.clientY);
+  sendMapCommand({ action: 'destroy', x: Math.max(0, Math.min(100, point.x)), y: Math.max(0, Math.min(100, point.y)) });
 });
 $('#fireLayer').addEventListener('click', (event) => {
   const fire = event.target.closest('.scene-fire');
@@ -696,32 +692,44 @@ let panPointer = null;
 let panStart = null;
 viewport.addEventListener('pointerdown', (event) => {
   if (event.target.closest('.pin,.scene-fire,.rubble-mark,button') || activeMapTool === 'destroy') return;
+  if (event.button !== 0 && event.button !== 2) return;
+  const orbit = orbitMode || event.button === 2 || event.shiftKey || event.altKey;
+  event.preventDefault();
   panPointer = event.pointerId;
-  panStart = { x: event.clientX, y: event.clientY, panX, panY };
+  panStart = { x: event.clientX, y: event.clientY, panX, panY, pitch: targetPitch, bearing: targetBearing, mode: orbit ? 'orbit' : 'pan' };
   viewport.setPointerCapture(event.pointerId);
-  viewport.classList.add('panning');
+  viewport.classList.toggle('panning', !orbit);
+  viewport.classList.toggle('orbiting', orbit);
 });
 viewport.addEventListener('pointermove', (event) => {
   if (panPointer === event.pointerId && panStart) {
-    panX = panStart.panX + event.clientX - panStart.x;
-    panY = panStart.panY + event.clientY - panStart.y;
-    applyWorldTransform();
+    if (panStart.mode === 'orbit') {
+      targetBearing = panStart.bearing + (event.clientX - panStart.x) * 0.22;
+      targetPitch = Math.max(5, Math.min(48, panStart.pitch - (event.clientY - panStart.y) * 0.14));
+      animateCamera();
+    } else {
+      panX = panStart.panX + event.clientX - panStart.x;
+      panY = panStart.panY + event.clientY - panStart.y;
+      applyWorldTransform();
+    }
   }
   const rect = viewport.getBoundingClientRect();
   const pointX = (event.clientX - rect.left) / rect.width;
   const pointY = (event.clientY - rect.top) / rect.height;
-  viewport.style.setProperty('--map-tilt-y', `${((pointX - .5) * -1.3).toFixed(2)}deg`);
-  viewport.style.setProperty('--map-tilt-x', `${((pointY - .5) * 1.1).toFixed(2)}deg`);
   viewport.style.setProperty('--light-x', `${(pointX * 100).toFixed(1)}%`);
   viewport.style.setProperty('--light-y', `${(pointY * 100).toFixed(1)}%`);
 });
-const stopPan = (event) => { if (panPointer === event.pointerId) { panPointer = null; panStart = null; viewport.classList.remove('panning'); } };
+const stopPan = (event) => {
+  if (panPointer !== event.pointerId) return;
+  panPointer = null;
+  panStart = null;
+  viewport.classList.remove('panning', 'orbiting');
+};
 viewport.addEventListener('pointerup', stopPan);
 viewport.addEventListener('pointercancel', stopPan);
+viewport.addEventListener('contextmenu', (event) => event.preventDefault());
 viewport.addEventListener('pointerleave', () => {
   if (panPointer === null) {
-    viewport.style.setProperty('--map-tilt-x', '0deg');
-    viewport.style.setProperty('--map-tilt-y', '0deg');
     viewport.style.setProperty('--light-x', '50%');
     viewport.style.setProperty('--light-y', '45%');
   }
@@ -730,7 +738,8 @@ viewport.addEventListener('wheel', (event) => { event.preventDefault(); setZoom(
 $$('.pin').forEach((pin) => {
   const hero = roster[pin.dataset.id];
   if (hero) { $('.pin-avatar', pin).src = hero.portrait; $('.pin-avatar', pin).alt = `Pin de ${hero.name}`; $('.pin-name', pin).textContent = hero.name; }
-  let dragging = false, startX = 0, startY = 0, originX = 0, originY = 0, lastMoveSent = 0;
+  let dragging = false, lastMoveSent = 0;
+  let projectPointerToMap = null;
   const sendPosition = () => {
     const position = { x: Number.parseFloat(pin.style.left), y: Number.parseFloat(pin.style.top) };
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'token-move', pin: pin.dataset.id, ...position }));
@@ -740,17 +749,16 @@ $$('.pin').forEach((pin) => {
   pin.addEventListener('pointerdown', (event) => {
     if (!isMaster && pin.dataset.id !== characterId) return;
     event.stopPropagation(); dragging = true; pin.classList.add('dragging'); pin.setPointerCapture(event.pointerId);
-    const rect = mapWorld.getBoundingClientRect(); startX = event.clientX; startY = event.clientY;
-    originX = Number.parseFloat(pin.style.left) || 0; originY = Number.parseFloat(pin.style.top) || 0;
+    projectPointerToMap = createMapProjection();
   });
   pin.addEventListener('pointermove', (event) => {
     if (!dragging) return;
-    const rect = mapWorld.getBoundingClientRect();
-    pin.style.left = `${Math.max(2, Math.min(98, originX + (event.clientX - startX) / rect.width * 100))}%`;
-    pin.style.top = `${Math.max(5, Math.min(96, originY + (event.clientY - startY) / rect.height * 100))}%`;
+    const point = projectPointerToMap(event.clientX, event.clientY);
+    pin.style.left = `${Math.max(2, Math.min(98, point.x))}%`;
+    pin.style.top = `${Math.max(5, Math.min(96, point.y))}%`;
     if (performance.now() - lastMoveSent > 90) { lastMoveSent = performance.now(); sendPosition(); }
   });
-  const finishDrag = () => { if (!dragging) return; dragging = false; pin.classList.remove('dragging'); sendPosition(); toast(`${hero?.name || 'Personagem'} moveu-se pelo mapa`); };
+  const finishDrag = () => { if (!dragging) return; dragging = false; projectPointerToMap = null; pin.classList.remove('dragging'); sendPosition(); toast(`${hero?.name || 'Personagem'} moveu-se pelo mapa`); };
   pin.addEventListener('pointerup', finishDrag);
   pin.addEventListener('pointercancel', finishDrag);
 });
@@ -810,8 +818,6 @@ viewport.addEventListener('pointermove', (event) => {
   const rect = viewport.getBoundingClientRect();
   const x = (event.clientX - rect.left) / rect.width;
   const y = (event.clientY - rect.top) / rect.height;
-  viewport.style.setProperty('--map-tilt-y', `${((x - 0.5) * -3).toFixed(2)}deg`);
-  viewport.style.setProperty('--map-tilt-x', `${((y - 0.5) * 3).toFixed(2)}deg`);
   viewport.style.setProperty('--map-x', `${((0.5 - x) * 10).toFixed(1)}px`);
   viewport.style.setProperty('--map-y', `${((0.5 - y) * 8).toFixed(1)}px`);
   if (channel && Date.now() - lastCursorSent > 90) {
@@ -821,7 +827,7 @@ viewport.addEventListener('pointermove', (event) => {
 });
 viewport.addEventListener('pointerleave', () => {
   if (document.body.classList.contains('immersive-mode')) return;
-  ['--map-tilt-x', '--map-tilt-y', '--map-x', '--map-y'].forEach((property) => viewport.style.setProperty(property, property.includes('tilt') ? '0deg' : '0px'));
+  ['--map-x', '--map-y'].forEach((property) => viewport.style.setProperty(property, '0px'));
 });
 
 $('#immersiveBtn').addEventListener('click', async () => {
@@ -834,8 +840,9 @@ $('#immersiveBtn').addEventListener('click', async () => {
       && await DeviceOrientationEvent.requestPermission() !== 'granted') return;
     window.addEventListener('deviceorientation', (event) => {
       if (!document.body.classList.contains('immersive-mode')) return;
-      viewport.style.setProperty('--map-tilt-y', `${((event.gamma || 0) * 0.12).toFixed(2)}deg`);
-      viewport.style.setProperty('--map-tilt-x', `${((event.beta || 0) * 0.08).toFixed(2)}deg`);
+      targetBearing = (event.gamma || 0) * 0.12;
+      targetPitch = Math.max(5, Math.min(48, 5 + (event.beta || 0) * 0.08));
+      animateCamera();
     }, { passive: true });
   } catch { /* pointer-based depth remains available */ }
 });
@@ -858,6 +865,9 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
     setMusicPanelOpen(false);
     overlay.classList.remove('show');
-    $('#mapCard').classList.remove('expanded');
+    if (expandedFallback) {
+      expandedFallback = false;
+      syncMapFullscreen();
+    }
   }
 });
