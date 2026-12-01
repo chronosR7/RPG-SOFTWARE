@@ -10,6 +10,9 @@ import dianaPortrait from '../assets/characters/portraits/diana.jpg';
 import sapolinoPortrait from '../assets/characters/portraits/sapolino.jpg';
 import soulrakPortrait from '../assets/characters/portraits/soulrak.jpg';
 import mestrePortrait from '../assets/characters/portraits/mestre.jpg';
+import { AudioController } from './map2d/audio-controller.js';
+import { MapCanvasEngine } from './map2d/map-renderer.js';
+import { GMControlPanel } from './map2d/gm-control-panel.js';
 import './mesa.css';
 
 const roster = {
@@ -21,6 +24,11 @@ const roster = {
     quote: 'O véu se abre diante de quem ousa olhar.', bio: 'Soulrak traz sua própria magia para a batalha em Greenest.' },
   mestre: { name: 'Mestre', role: 'Mestre da Mesa', initial: 'M', color: 'gold', portrait: mestrePortrait,
     quote: 'O destino rola os dados.', bio: 'A voz que guia a aventura e revela os perigos da Costa da Espada.' },
+};
+const firePositions = {
+  'fire-northwest': { x: 12, y: 13 }, 'fire-west': { x: 27, y: 26 }, 'fire-center-west': { x: 39, y: 32 },
+  'fire-center': { x: 53, y: 29 }, 'fire-northeast': { x: 86, y: 16 }, 'fire-east': { x: 91, y: 34 },
+  'fire-southwest': { x: 17, y: 50 }, 'fire-south-center': { x: 47, y: 56 }, 'fire-south-east': { x: 80, y: 54 }, 'fire-river-east': { x: 94, y: 72 },
 };
 
 const characterId = new URLSearchParams(location.search).get('personagem');
@@ -69,12 +77,15 @@ let trackAudioEnabled = false;
 let socket;
 let pendingMasterLoadId = null;
 let lastMasterPosition = 0;
-let campaignMapState = { firesOut: [], rubble: [], tokens: {}, ambience: true, fog: false, rain: false };
+let campaignMapState = {
+  firesOut: [], rubble: [], tokens: {}, monsters: [], effects: [], visibility: [], lights: [], templates: [],
+  ambience: true, fog: false, hideMonsters: true, rain: false, weather: 'none', weatherIntensity: .55, wind: .12, timeOfDay: 'day', grid: true,
+};
 let activeMapTool = 'none';
 let localSoundEnabled = false;
-let ambientContext = null;
-let ambientBirdTimer = null;
-let ambientCrackleTimer = null;
+const audioController = new AudioController();
+let mapEngine = null;
+let gmPanel = null;
 
 function setMusicPanelOpen(open) {
   if (!musicPanel || !musicToggle) return;
@@ -246,155 +257,40 @@ function sendMapCommand(message) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'map-command', ...message }));
 }
 
+function playMapSound(effect, point) {
+  if (!localSoundEnabled) return;
+  audioController.play(effect, { pan: Number.isFinite(point?.x) ? point.x / 50 - 1 : 0 });
+}
+
 function applyMapState(state) {
-  campaignMapState = state;
+  const previous = campaignMapState;
+  campaignMapState = { ...campaignMapState, ...state };
   const extinguished = new Set(state.firesOut || []);
   $$('.scene-fire').forEach((fire) => fire.classList.toggle('extinguished', extinguished.has(fire.dataset.fire)));
-  $('#mapViewport').classList.toggle('effect-fog', Boolean(state.fog));
-  $('#mapViewport').classList.toggle('effect-rain', Boolean(state.rain));
-  $('.tool[data-action="fog"]')?.classList.toggle('active', Boolean(state.fog));
-  $('.tool[data-action="rain"]')?.classList.toggle('active', Boolean(state.rain));
-  $('.tool[data-action="ambience"]')?.classList.toggle('active', Boolean(state.ambience));
-  const rubbleLayer = $('#rubbleLayer');
-  rubbleLayer.replaceChildren();
-  (state.rubble || []).forEach((mark) => {
-    const rubble = document.createElement('button');
-    rubble.type = 'button';
-    rubble.className = 'rubble-mark';
-    rubble.title = isMaster ? 'Dano no cenário · use Reparar para remover' : 'Cenário destruído';
-    rubble.setAttribute('aria-label', 'Destroços no cenário');
-    rubble.style.left = `${mark.x}%`;
-    rubble.style.top = `${mark.y}%`;
-    rubble.style.setProperty('--rubble-rotation', `${mark.rotation || 0}deg`);
-    rubble.dataset.rubbleId = mark.id;
-    rubble.addEventListener('click', (event) => {
-      event.stopPropagation();
-      if (isMaster && activeMapTool === 'erase') sendMapCommand({ action: 'erase', id: mark.id });
-    });
-    rubbleLayer.append(rubble);
-  });
-  for (const [id, position] of Object.entries(state.tokens || {})) {
+  for (const [id, position] of Object.entries(campaignMapState.tokens || {})) {
     const pin = $(`.pin[data-id="${CSS.escape(id)}"]`);
     if (pin && Number.isFinite(position.x) && Number.isFinite(position.y)) {
       pin.style.left = `${position.x}%`;
       pin.style.top = `${position.y}%`;
     }
   }
-  resizeRelief?.syncPins();
-  if (!state.ambience && ambientContext) stopAmbientSoundscape();
-  $('#ambientSoundBtn')?.classList.toggle('active', localSoundEnabled && Boolean(state.ambience));
-  const burning = $$('.scene-fire').length - extinguished.size;
-  $('#effectLabel').textContent = state.fog ? 'Névoa sobre Greenest' : state.rain ? 'Chuva em Greenest' : `${burning} focos ativos · ${state.rubble?.length || 0} áreas danificadas`;
-}
-
-function stopAmbientSoundscape() {
-  clearTimeout(ambientBirdTimer);
-  clearTimeout(ambientCrackleTimer);
-  ambientBirdTimer = null;
-  ambientCrackleTimer = null;
-  const context = ambientContext;
-  ambientContext = null;
-  if (context && context.state !== 'closed') context.close();
-  $('#ambientSoundBtn')?.classList.remove('active');
-}
-
-function startAmbientSoundscape() {
-  if (ambientContext || !campaignMapState.ambience) return;
-  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContextClass) return toast('Áudio ambiente indisponível neste navegador');
-  const context = new AudioContextClass();
-  ambientContext = context;
-  const length = context.sampleRate * 3;
-  const noise = context.createBuffer(1, length, context.sampleRate);
-  const samples = noise.getChannelData(0);
-  let brown = 0;
-  for (let i = 0; i < length; i += 1) {
-    const white = Math.random() * 2 - 1;
-    brown = (brown + 0.025 * white) / 1.025;
-    samples[i] = brown * 3.5;
+  mapEngine?.setState(campaignMapState);
+  gmPanel?.setState(campaignMapState);
+  audioController.setScene({ ...campaignMapState, ambience: localSoundEnabled && campaignMapState.ambience });
+  if (previous.weather !== campaignMapState.weather && campaignMapState.weather === 'rain') playMapSound('thunder');
+  if (campaignMapState.templates.length > (previous.templates || []).length) playMapSound('spell', campaignMapState.templates.at(-1));
+  if (localSoundEnabled && campaignMapState.effects.length > (previous.effects || []).length) {
+    const effect = campaignMapState.effects.at(-1);
+    playMapSound(effect?.kind === 'magic' ? 'spell' : 'blast', effect);
   }
-  const makeBed = ({ type, frequency, q = 0.6, level, modulation = 0.05 }) => {
-    const source = context.createBufferSource();
-    source.buffer = noise;
-    source.loop = true;
-    const filter = context.createBiquadFilter();
-    filter.type = type;
-    filter.frequency.value = frequency;
-    filter.Q.value = q;
-    const gain = context.createGain();
-    gain.gain.value = level;
-    const lfo = context.createOscillator();
-    const lfoGain = context.createGain();
-    lfo.frequency.value = modulation;
-    lfoGain.gain.value = level * 0.28;
-    lfo.connect(lfoGain).connect(gain.gain);
-    source.connect(filter).connect(gain).connect(context.destination);
-    lfo.start();
-    source.start();
-  };
-  makeBed({ type: 'lowpass', frequency: 270, level: 0.24, modulation: 0.08 }); // wind over the fields
-  makeBed({ type: 'bandpass', frequency: 2100, q: 0.35, level: 0.045, modulation: 0.16 }); // leaves and branches
-  makeBed({ type: 'lowpass', frequency: 145, q: 0.5, level: 0.12, modulation: 0.04 }); // distant town ambience
-  makeBed({ type: 'bandpass', frequency: 540, q: 0.55, level: 0.016, modulation: 0.07 }); // very distant crowd murmur
-  const bird = () => {
-    if (ambientContext !== context || context.state === 'closed') return;
-    const now = context.currentTime;
-    const oscillator = context.createOscillator();
-    const envelope = context.createGain();
-    const pan = context.createStereoPanner();
-    const startHz = 1700 + Math.random() * 1100;
-    oscillator.type = 'sine';
-    oscillator.frequency.setValueAtTime(startHz, now);
-    oscillator.frequency.exponentialRampToValueAtTime(startHz * (1.35 + Math.random() * 0.35), now + 0.12);
-    oscillator.frequency.exponentialRampToValueAtTime(startHz * 0.72, now + 0.4);
-    envelope.gain.setValueAtTime(0, now);
-    envelope.gain.linearRampToValueAtTime(0.035, now + 0.025);
-    envelope.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
-    pan.pan.value = Math.random() * 1.5 - 0.75;
-    oscillator.connect(envelope).connect(pan).connect(context.destination);
-    oscillator.start(now);
-    oscillator.stop(now + 0.45);
-    ambientBirdTimer = setTimeout(bird, 2600 + Math.random() * 5100);
-  };
-  const crackle = () => {
-    if (ambientContext !== context || context.state === 'closed') return;
-    if ($$('.scene-fire').length > campaignMapState.firesOut.length) {
-      const now = context.currentTime;
-      const popBuffer = context.createBuffer(1, Math.floor(context.sampleRate * 0.07), context.sampleRate);
-      const popData = popBuffer.getChannelData(0);
-      for (let i = 0; i < popData.length; i += 1) popData[i] = (Math.random() * 2 - 1) * (1 - i / popData.length);
-      const source = context.createBufferSource();
-      const filter = context.createBiquadFilter();
-      const envelope = context.createGain();
-      source.buffer = popBuffer;
-      filter.type = 'bandpass';
-      filter.frequency.value = 1500 + Math.random() * 1700;
-      filter.Q.value = 0.7;
-      envelope.gain.value = 0.025 + Math.random() * 0.025;
-      source.connect(filter).connect(envelope).connect(context.destination);
-      source.start(now);
-    }
-    ambientCrackleTimer = setTimeout(crackle, 380 + Math.random() * 1500);
-  };
-  bird();
-  crackle();
-  $('#ambientSoundBtn')?.classList.add('active');
-}
-
-function setMapTool(tool) {
-  activeMapTool = activeMapTool === tool ? 'none' : tool;
-  $$('.tool[data-action]').forEach((button) => {
-    const action = button.dataset.action;
-    button.classList.toggle('active', action === activeMapTool || ((action === 'fog' || action === 'rain' || action === 'ambience') && Boolean(campaignMapState[action])));
-  });
-  const hints = {
-    none: 'Apenas o Mestre modifica o mapa',
-    fire: 'Clique nos focos de fogo para apagar ou reacender',
-    destroy: 'Clique numa área para marcar destroços',
-    erase: 'Clique nos destroços para reparar',
-  };
-  $('#mapToolHint').textContent = hints[activeMapTool] || 'Apenas o Mestre modifica o mapa';
-  $('#mapViewport').dataset.tool = activeMapTool;
+  $('#ambientSoundBtn')?.classList.toggle('active', localSoundEnabled);
+  const burning = $$('.scene-fire').length - extinguished.size;
+  const damageCount = (campaignMapState.rubble || []).length + (campaignMapState.effects || []).filter((effect) => effect.kind === 'rubble').length;
+  $('#effectLabel').textContent = campaignMapState.fog ? 'Névoa de guerra ativa' : campaignMapState.weather === 'rain' ? 'Chuva sobre Greenest' : `${burning} focos ativos · ${damageCount} áreas danificadas`;
+  const previousFires = new Set(previous.firesOut || []);
+  const currentFires = new Set(campaignMapState.firesOut || []);
+  const changedFire = [...new Set([...previousFires, ...currentFires])].find((id) => previousFires.has(id) !== currentFires.has(id));
+  if (changedFire) playMapSound('clash', firePositions[changedFire]);
 }
 
 function connectCampaignRoom() {
@@ -409,6 +305,10 @@ function connectCampaignRoom() {
     try { message = JSON.parse(data); } catch { return; }
     if (message.type === 'map-state') {
       applyMapState(message.state);
+      return;
+    }
+    if (message.type === 'map-ping') {
+      mapEngine?.addPing(message.ping);
       return;
     }
     if (message.type !== 'track-state') return;
@@ -527,105 +427,76 @@ $('#cycleHero').addEventListener('click', () => {
   showHero(order[(order.indexOf(currentHero) + 1) % order.length]);
 });
 
-if (!isMaster) $('#scenarioTools')?.remove();
 const mapWorld = $('#mapWorld');
+const mapCard = $('#mapCard');
 const pins = $$('.pin');
-let reliefController = null;
-let requestedLightingPreset = 1;
-const resizeRelief = () => reliefController?.();
-Object.assign(resizeRelief, {
-  syncPins: () => reliefController?.syncPins(),
-  getLightingPreset: () => reliefController?.getLightingPreset() ?? requestedLightingPreset,
-  setLightingPreset: (index) => {
-    requestedLightingPreset = (index + 4) % 4;
-    reliefController?.setLightingPreset(requestedLightingPreset);
-    return requestedLightingPreset;
-  },
+if (!isMaster) $('#gmHud')?.remove();
+mapEngine = new MapCanvasEngine({
+  viewport,
+  world: mapWorld,
+  image: $('#mapArt'),
+  pins,
+  onSound: (effect, point) => playMapSound(effect, point),
 });
-import('./greenest-relief.js').then(({ mountGreenestRelief }) => {
-  reliefController = mountGreenestRelief({ canvas: document.querySelector('#map3dCanvas'), mapArt: document.querySelector('.map-art'), mapWorld, viewport, pins });
-  reliefController.setLightingPreset(requestedLightingPreset);
-}).catch((error) => console.warn('Greenest relief module unavailable; keeping the illustrated map.', error));
+if (isMaster) {
+  gmPanel = new GMControlPanel({
+    root: $('#gmHud'), viewport, engine: mapEngine, sendCommand: sendMapCommand, toast,
+    audio: audioController,
+    onToolChange: (tool) => { activeMapTool = tool; },
+    onAudioEnabled: () => { localSoundEnabled = true; $('#ambientSoundBtn')?.classList.add('active'); },
+  });
+}
+
+pins.forEach((pin) => {
+  const hero = roster[pin.dataset.id];
+  if (hero) {
+    $('.pin-avatar', pin).src = hero.portrait;
+    $('.pin-avatar', pin).alt = `Pin de ${hero.name}`;
+    $('.pin-name', pin).textContent = hero.name;
+  }
+  try {
+    const saved = JSON.parse(localStorage.getItem(`pin-${pin.dataset.id}`) || 'null');
+    if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) {
+      pin.style.left = `${saved.x}%`;
+      pin.style.top = `${saved.y}%`;
+    }
+  } catch { /* local storage may be unavailable */ }
+});
+
 let zoom = 1;
 let targetZoom = 1;
 let panX = 0;
 let panY = 0;
-let cameraPitch = 5;
-let targetPitch = 5;
-let cameraBearing = 0;
-let targetBearing = 0;
-let cameraFrame = 0;
-let orbitMode = false;
-function animateCamera() {
-  if (cameraFrame) return;
-  cameraFrame = requestAnimationFrame(() => {
-    cameraFrame = 0;
-    const bearingDelta = ((targetBearing - cameraBearing + 540) % 360) - 180;
-    zoom += (targetZoom - zoom) * 0.18;
-    cameraPitch += (targetPitch - cameraPitch) * 0.16;
-    cameraBearing += bearingDelta * 0.16;
-    if (Math.abs(targetZoom - zoom) < 0.001) zoom = targetZoom;
-    if (Math.abs(targetPitch - cameraPitch) < 0.02) cameraPitch = targetPitch;
-    if (Math.abs(bearingDelta) < 0.02) cameraBearing = targetBearing;
-    applyWorldTransform();
-    if (zoom !== targetZoom || cameraPitch !== targetPitch || cameraBearing !== targetBearing) animateCamera();
-  });
-}
+let targetPanX = 0;
+let targetPanY = 0;
+let viewFrame = 0;
 function applyWorldTransform() {
   mapWorld.style.setProperty('--map-scale', zoom);
   mapWorld.style.setProperty('--pan-x', `${panX}px`);
   mapWorld.style.setProperty('--pan-y', `${panY}px`);
-  mapWorld.style.setProperty('--camera-pitch', `${cameraPitch}deg`);
-  mapWorld.style.setProperty('--camera-bearing', `${cameraBearing}deg`);
 }
-function createMapProjection() {
-  const quad = mapWorld.getBoxQuads?.()[0];
-  if (!quad) {
-    const rect = mapWorld.getBoundingClientRect();
-    return (x, y) => ({ x: (x - rect.left) / rect.width * 100, y: (y - rect.top) / rect.height * 100 });
-  }
-  const corners = [quad.p1, quad.p2, quad.p3, quad.p4];
-  const unit = [[0, 0], [1, 0], [1, 1], [0, 1]];
-  const equations = [];
-  for (let i = 0; i < 4; i += 1) {
-    const [u, v] = unit[i];
-    const { x, y } = corners[i];
-    equations.push([u, v, 1, 0, 0, 0, -u * x, -v * x, x]);
-    equations.push([0, 0, 0, u, v, 1, -u * y, -v * y, y]);
-  }
-  for (let column = 0; column < 8; column += 1) {
-    let pivot = column;
-    for (let row = column + 1; row < 8; row += 1) {
-      if (Math.abs(equations[row][column]) > Math.abs(equations[pivot][column])) pivot = row;
-    }
-    [equations[column], equations[pivot]] = [equations[pivot], equations[column]];
-    const divisor = equations[column][column];
-    if (Math.abs(divisor) < 1e-8) {
-      const rect = mapWorld.getBoundingClientRect();
-      return (x, y) => ({ x: (x - rect.left) / rect.width * 100, y: (y - rect.top) / rect.height * 100 });
-    }
-    for (let j = column; j <= 8; j += 1) equations[column][j] /= divisor;
-    for (let row = 0; row < 8; row += 1) {
-      if (row === column) continue;
-      const factor = equations[row][column];
-      for (let j = column; j <= 8; j += 1) equations[row][j] -= factor * equations[column][j];
-    }
-  }
-  const [a, b, c, d, e, f, g, h] = equations.map((row) => row[8]);
-  return (screenX, screenY) => {
-    const A = a - screenX * g;
-    const B = b - screenX * h;
-    const C = screenX - c;
-    const D = d - screenY * g;
-    const E = e - screenY * h;
-    const F = screenY - f;
-    const determinant = A * E - B * D;
-    if (Math.abs(determinant) < 1e-8) return { x: 50, y: 50 };
-    return { x: (C * E - B * F) / determinant * 100, y: (A * F - C * D) / determinant * 100 };
-  };
+function animateView() {
+  if (viewFrame) return;
+  viewFrame = requestAnimationFrame(() => {
+    viewFrame = 0;
+    zoom += (targetZoom - zoom) * .2;
+    panX += (targetPanX - panX) * .24;
+    panY += (targetPanY - panY) * .24;
+    if (Math.abs(targetZoom - zoom) < .001) zoom = targetZoom;
+    if (Math.abs(targetPanX - panX) < .2) panX = targetPanX;
+    if (Math.abs(targetPanY - panY) < .2) panY = targetPanY;
+    applyWorldTransform();
+    if (zoom !== targetZoom || panX !== targetPanX || panY !== targetPanY) animateView();
+  });
 }
-function setZoom(next) { targetZoom = Math.max(1, Math.min(2.2, next)); animateCamera(); }
-const mapCard = $('#mapCard');
+function setZoom(next) {
+  targetZoom = Math.max(1, Math.min(2.5, next));
+  const maxPanX = mapWorld.clientWidth * (targetZoom - 1) * .5;
+  const maxPanY = mapWorld.clientHeight * (targetZoom - 1) * .5;
+  targetPanX = clamp(targetPanX, -maxPanX, maxPanX);
+  targetPanY = clamp(targetPanY, -maxPanY, maxPanY);
+  animateView();
+}
 let expandedFallback = false;
 function isMapFullscreen() {
   return document.fullscreenElement === mapCard || document.webkitFullscreenElement === mapCard;
@@ -637,7 +508,7 @@ function syncMapFullscreen() {
   const button = $('#fullscreenBtn');
   button.title = expanded ? 'Sair da tela cheia' : 'Expandir mapa';
   button.setAttribute('aria-label', button.title);
-  requestAnimationFrame(resizeRelief);
+  requestAnimationFrame(() => mapEngine.resize());
 }
 async function toggleMapFullscreen() {
   if (isMapFullscreen()) {
@@ -647,143 +518,211 @@ async function toggleMapFullscreen() {
     expandedFallback = false;
     syncMapFullscreen();
   } else if (mapCard.requestFullscreen) {
-    try {
-      await mapCard.requestFullscreen({ navigationUI: 'hide' });
-    } catch {
-      expandedFallback = true;
-      syncMapFullscreen();
-    }
-  } else {
-    expandedFallback = true;
-    syncMapFullscreen();
-  }
+    try { await mapCard.requestFullscreen({ navigationUI: 'hide' }); }
+    catch { expandedFallback = true; syncMapFullscreen(); }
+  } else { expandedFallback = true; syncMapFullscreen(); }
 }
 document.addEventListener('fullscreenchange', syncMapFullscreen);
 document.addEventListener('webkitfullscreenchange', syncMapFullscreen);
-$('#zoomIn').addEventListener('click', () => setZoom(targetZoom + 0.15));
-$('#zoomOut').addEventListener('click', () => setZoom(targetZoom - 0.15));
+window.addEventListener('resize', () => mapEngine.resize(), { passive: true });
+const fullscreenResizeObserver = new ResizeObserver(() => requestAnimationFrame(() => mapEngine.resize()));
+fullscreenResizeObserver.observe(mapCard);
+fullscreenResizeObserver.observe(viewport);
+$('#zoomIn').addEventListener('click', () => setZoom(targetZoom + .15));
+$('#zoomOut').addEventListener('click', () => setZoom(targetZoom - .15));
 $('#fullscreenBtn').addEventListener('click', toggleMapFullscreen);
-$('#lightingToggle').addEventListener('click', (event) => {
-  const index = (resizeRelief.getLightingPreset() + 1) % 4;
-  const label = resizeRelief.setLightingPreset(index);
-  const names = ['Amanhecer', 'Meio-dia', 'Entardecer', 'Noite'];
-  event.currentTarget.title = `Luz do mapa: ${names[label]}`;
-  event.currentTarget.setAttribute('aria-label', event.currentTarget.title);
-  toast(`Luz do mapa · ${names[label]}`);
-});
-$('#compassReset').addEventListener('click', () => {
-  targetBearing = 0;
-  targetPitch = 5;
-  setZoom(1);
-  animateCamera();
-});
-$('#orbitToggle').addEventListener('click', (event) => {
-  orbitMode = !orbitMode;
-  event.currentTarget.classList.toggle('active', orbitMode);
-  event.currentTarget.setAttribute('aria-pressed', String(orbitMode));
-  toast(orbitMode ? 'Órbita ativada · arraste o mapa para girar' : 'Órbita desativada · arraste para mover');
-});
-$('#reliefToggle')?.addEventListener('click', (event) => {
-  const enabled = viewport.classList.toggle('relief-mode');
-  event.currentTarget.classList.toggle('active', enabled);
-  event.currentTarget.setAttribute('aria-pressed', String(enabled));
-});
-$('#ambientSoundBtn').addEventListener('click', () => {
-  if (!campaignMapState.ambience) return toast('O Mestre silenciou o ambiente');
+
+$('#ambientSoundBtn')?.addEventListener('click', async () => {
+  if (!campaignMapState.ambience) return toast('O ambiente foi silenciado pelo Mestre');
   localSoundEnabled = !localSoundEnabled;
-  if (localSoundEnabled) startAmbientSoundscape(); else stopAmbientSoundscape();
+  try {
+    if (localSoundEnabled) await audioController.enable();
+    audioController.setScene({ ...campaignMapState, ambience: localSoundEnabled && campaignMapState.ambience });
+    $('#ambientSoundBtn').classList.toggle('active', localSoundEnabled);
+  } catch { localSoundEnabled = false; toast('Áudio indisponível neste navegador'); }
 });
-$$('.tool[data-action]').forEach((button) => button.addEventListener('click', () => {
-  const action = button.dataset.action;
-  if (['fire', 'destroy', 'erase'].includes(action)) setMapTool(action);
-  else if (action === 'restore') { setMapTool('none'); sendMapCommand({ action }); toast('Cenário restaurado'); }
-  else if (['fog', 'rain', 'ambience'].includes(action)) {
-    const enabled = !campaignMapState[action];
-    sendMapCommand({ action, enabled });
-    if (action === 'ambience') { localSoundEnabled = enabled; if (enabled) startAmbientSoundscape(); else stopAmbientSoundscape(); }
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const nearestByDistance = (items, point, threshold = 34) => {
+  const rect = mapWorld.getBoundingClientRect();
+  let nearest = null;
+  let best = threshold;
+  for (const item of items) {
+    const distance = Math.hypot((item.x - point.x) / 100 * rect.width, (item.y - point.y) / 100 * rect.height);
+    if (distance < best) { nearest = item; best = distance; }
   }
-}));
-mapWorld.addEventListener('click', (event) => {
-  if (!isMaster || activeMapTool !== 'destroy' || event.target.closest('.pin,.scene-fire,.rubble-mark')) return;
-  const point = createMapProjection()(event.clientX, event.clientY);
-  sendMapCommand({ action: 'destroy', x: Math.max(0, Math.min(100, point.x)), y: Math.max(0, Math.min(100, point.y)) });
-});
+  return nearest;
+};
+
 $('#fireLayer').addEventListener('click', (event) => {
   const fire = event.target.closest('.scene-fire');
-  if (isMaster && activeMapTool === 'fire' && fire) { event.stopPropagation(); sendMapCommand({ action: 'fire', fireId: fire.dataset.fire }); }
+  if (!isMaster || activeMapTool !== 'fire' || !fire) return;
+  event.stopPropagation();
+  sendMapCommand({ action: 'fire', fireId: fire.dataset.fire });
 });
-let panPointer = null;
-let panStart = null;
+
+let gesture = null;
+let suppressClickUntil = 0;
+let lastMonsterSync = 0;
 viewport.addEventListener('pointerdown', (event) => {
-  if (event.target.closest('.pin,.scene-fire,.rubble-mark,button') || activeMapTool === 'destroy') return;
   if (event.button !== 0 && event.button !== 2) return;
-  const orbit = orbitMode || event.button === 2 || event.shiftKey || event.altKey;
-  event.preventDefault();
-  panPointer = event.pointerId;
-  panStart = { x: event.clientX, y: event.clientY, panX, panY, pitch: targetPitch, bearing: targetBearing, mode: orbit ? 'orbit' : 'pan' };
-  viewport.setPointerCapture(event.pointerId);
-  viewport.classList.toggle('panning', !orbit);
-  viewport.classList.toggle('orbiting', orbit);
-});
-viewport.addEventListener('pointermove', (event) => {
-  if (panPointer === event.pointerId && panStart) {
-    if (panStart.mode === 'orbit') {
-      targetBearing = panStart.bearing + (event.clientX - panStart.x) * 0.22;
-      targetPitch = Math.max(5, Math.min(48, panStart.pitch - (event.clientY - panStart.y) * 0.14));
-      animateCamera();
-    } else {
-      panX = panStart.panX + event.clientX - panStart.x;
-      panY = panStart.panY + event.clientY - panStart.y;
-      applyWorldTransform();
+  if (event.target.closest('.gm-hud,button,input,select,.pin,.scene-fire')) return;
+  const point = mapEngine.pointFromEvent(event);
+  if (isMaster && ['reveal', 'hide'].includes(activeMapTool)) {
+    event.preventDefault();
+    gesture = { type: 'visibility', pointer: event.pointerId, action: activeMapTool, points: [point] };
+    viewport.setPointerCapture(event.pointerId);
+    mapEngine.setPreview({ mode: 'visibility', action: activeMapTool, points: gesture.points, radius: 5 });
+    return;
+  }
+  if (isMaster && activeMapTool === 'template') {
+    event.preventDefault();
+    gesture = { type: 'template', pointer: event.pointerId, start: point, end: point };
+    viewport.setPointerCapture(event.pointerId);
+    mapEngine.setPreview({ ...gmPanel.valuesForTool(point, point), mode: 'template', start: point, end: point });
+    return;
+  }
+  if (isMaster && activeMapTool === 'monster') {
+    const monster = mapEngine.hitMonster(point);
+    if (monster) {
+      event.preventDefault();
+      gesture = { type: 'monster', pointer: event.pointerId, id: monster.id, label: monster.label, point };
+      viewport.setPointerCapture(event.pointerId);
+      mapEngine.setPreview({ mode: 'monster', start: point, end: point });
+      return;
     }
   }
-  const rect = viewport.getBoundingClientRect();
-  const pointX = (event.clientX - rect.left) / rect.width;
-  const pointY = (event.clientY - rect.top) / rect.height;
-  viewport.style.setProperty('--light-x', `${(pointX * 100).toFixed(1)}%`);
-  viewport.style.setProperty('--light-y', `${(pointY * 100).toFixed(1)}%`);
+  if (isMaster && activeMapTool !== 'none') return;
+  event.preventDefault();
+  gesture = { type: 'pan', pointer: event.pointerId, x: event.clientX, y: event.clientY, panX: targetPanX, panY: targetPanY };
+  viewport.setPointerCapture(event.pointerId);
+  viewport.classList.add('panning');
 });
-const stopPan = (event) => {
-  if (panPointer !== event.pointerId) return;
-  panPointer = null;
-  panStart = null;
-  viewport.classList.remove('panning', 'orbiting');
-};
-viewport.addEventListener('pointerup', stopPan);
-viewport.addEventListener('pointercancel', stopPan);
-viewport.addEventListener('contextmenu', (event) => event.preventDefault());
-viewport.addEventListener('pointerleave', () => {
-  if (panPointer === null) {
-    viewport.style.setProperty('--light-x', '50%');
-    viewport.style.setProperty('--light-y', '45%');
+viewport.addEventListener('pointermove', (event) => {
+  if (!gesture || gesture.pointer !== event.pointerId) {
+    if (isMaster && activeMapTool === 'light' && !event.target.closest('.gm-hud')) {
+      const point = mapEngine.pointFromEvent(event);
+      mapEngine.setPreview({ ...gmPanel.valuesForTool(point), mode: 'light', start: point, radius: gmPanel.lightRadius });
+    }
+    return;
+  }
+  if (gesture.type === 'pan') {
+    const zoomTravel = (Math.max(zoom, targetZoom) - 1) * .5;
+    const maxPanX = Math.max(10, mapWorld.clientWidth * zoomTravel);
+    const maxPanY = Math.max(10, mapWorld.clientHeight * zoomTravel);
+    targetPanX = clamp(gesture.panX + event.clientX - gesture.x, -maxPanX, maxPanX);
+    targetPanY = clamp(gesture.panY + event.clientY - gesture.y, -maxPanY, maxPanY);
+    animateView();
+  } else if (gesture.type === 'visibility') {
+    const point = mapEngine.pointFromEvent(event);
+    const last = gesture.points.at(-1);
+    if (Math.hypot((last.x - point.x) * viewport.clientWidth / 100, (last.y - point.y) * viewport.clientHeight / 100) > Math.max(8, viewport.clientWidth * .009)) gesture.points.push(point);
+    mapEngine.setPreview({ mode: 'visibility', action: gesture.action, points: gesture.points, radius: 5 });
+  } else if (gesture.type === 'template') {
+    gesture.end = mapEngine.pointFromEvent(event);
+    mapEngine.setPreview({ ...gmPanel.valuesForTool(gesture.start, gesture.end), mode: 'template', start: gesture.start, end: gesture.end });
+  } else if (gesture.type === 'monster') {
+    const point = mapEngine.pointFromEvent(event);
+    gesture.point = point;
+    const monsters = campaignMapState.monsters.map((monster) => monster.id === gesture.id ? { ...monster, ...point } : monster);
+    campaignMapState = { ...campaignMapState, monsters };
+    mapEngine.setState(campaignMapState);
+    mapEngine.setPreview({ mode: 'monster', start: point, end: point });
+    if (performance.now() - lastMonsterSync > 90) {
+      lastMonsterSync = performance.now();
+      sendMapCommand({ action: 'move-monster', id: gesture.id, ...point });
+    }
   }
 });
-viewport.addEventListener('wheel', (event) => { event.preventDefault(); setZoom(zoom + (event.deltaY < 0 ? .08 : -.08)); }, { passive: false });
+function finishGesture(event) {
+  if (!gesture || gesture.pointer !== event.pointerId) return;
+  const completed = gesture;
+  gesture = null;
+  viewport.classList.remove('panning');
+  mapEngine.setPreview(null);
+  if (completed.type === 'visibility') sendMapCommand({ action: 'visibility-stroke', mode: completed.action, points: completed.points, radius: 5 });
+  if (completed.type === 'template') {
+    const config = gmPanel.valuesForTool(completed.start, completed.end);
+    if (config) sendMapCommand(config);
+    suppressClickUntil = performance.now() + 350;
+  }
+  if (completed.type === 'monster') {
+    if (completed.point) sendMapCommand({ action: 'move-monster', id: completed.id, ...completed.point });
+    suppressClickUntil = performance.now() + 350;
+  }
+}
+viewport.addEventListener('pointerup', finishGesture);
+viewport.addEventListener('pointercancel', finishGesture);
+viewport.addEventListener('contextmenu', (event) => event.preventDefault());
+viewport.addEventListener('click', (event) => {
+  if (!isMaster || performance.now() < suppressClickUntil || event.target.closest('.gm-hud,button,.pin,.scene-fire')) return;
+  const point = mapEngine.pointFromEvent(event);
+  if (activeMapTool === 'light') mapEngine.setPreview(null);
+  if (activeMapTool === 'ping') {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'map-ping', ...point, color: '#ffe0a0' }));
+    return;
+  }
+  if (activeMapTool === 'erase') {
+    const decal = nearestByDistance([...(campaignMapState.effects || []), ...(campaignMapState.rubble || [])], point);
+    const light = nearestByDistance(campaignMapState.lights || [], point);
+    if (decal) sendMapCommand({ action: 'erase', id: decal.id });
+    else if (light) sendMapCommand({ action: 'remove-light', id: light.id });
+    return;
+  }
+  if (activeMapTool === 'light') {
+    const light = nearestByDistance(campaignMapState.lights || [], point);
+    sendMapCommand(light ? { action: 'remove-light', id: light.id } : gmPanel.valuesForTool(point));
+    return;
+  }
+  if (activeMapTool === 'monster' && !mapEngine.hitMonster(point)) {
+    const monster = gmPanel.valuesForTool(point);
+    if (monster) sendMapCommand(monster);
+    return;
+  }
+  const command = gmPanel?.valuesForTool(point);
+  if (command) sendMapCommand(command);
+});
+viewport.addEventListener('wheel', (event) => {
+  if (event.target.closest('.gm-hud')) return;
+  event.preventDefault();
+  setZoom(targetZoom + (event.deltaY < 0 ? .08 : -.08));
+}, { passive: false });
+viewport.addEventListener('pointerleave', () => {
+  if (activeMapTool === 'light' && !gesture) mapEngine.setPreview(null);
+});
+
+function persistAndBroadcastPin(pin) {
+  const position = { x: Number.parseFloat(pin.style.left), y: Number.parseFloat(pin.style.top) };
+  if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) return;
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'token-move', pin: pin.dataset.id, ...position }));
+  try { localStorage.setItem(`pin-${pin.dataset.id}`, JSON.stringify(position)); } catch { /* local storage may be unavailable */ }
+  channel?.postMessage({ type: 'pin', id: clientId, pin: pin.dataset.id, ...position });
+  mapEngine.drawTokens();
+}
 pins.forEach((pin) => {
-  const hero = roster[pin.dataset.id];
-  if (hero) { $('.pin-avatar', pin).src = hero.portrait; $('.pin-avatar', pin).alt = `Pin de ${hero.name}`; $('.pin-name', pin).textContent = hero.name; }
-  let dragging = false, lastMoveSent = 0;
-  let projectPointerToMap = null;
-  const sendPosition = () => {
-    const position = { x: Number.parseFloat(pin.style.left), y: Number.parseFloat(pin.style.top) };
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'token-move', pin: pin.dataset.id, ...position }));
-    try { localStorage.setItem(`pin-${pin.dataset.id}`, JSON.stringify(position)); } catch { /* keep position in memory */ }
-    channel?.postMessage({ type: 'pin', id: clientId, pin: pin.dataset.id, ...position });
-  };
+  let dragging = false;
+  let lastMoveSent = 0;
   pin.addEventListener('pointerdown', (event) => {
     if (!isMaster && pin.dataset.id !== characterId) return;
-    event.stopPropagation(); dragging = true; pin.classList.add('dragging'); pin.setPointerCapture(event.pointerId);
-    projectPointerToMap = createMapProjection();
+    event.stopPropagation();
+    dragging = true;
+    pin.classList.add('dragging');
+    pin.setPointerCapture(event.pointerId);
   });
   pin.addEventListener('pointermove', (event) => {
     if (!dragging) return;
-    const point = projectPointerToMap(event.clientX, event.clientY);
-    pin.style.left = `${Math.max(2, Math.min(98, point.x))}%`;
-    pin.style.top = `${Math.max(5, Math.min(96, point.y))}%`;
-    resizeRelief.syncPins();
-    if (performance.now() - lastMoveSent > 90) { lastMoveSent = performance.now(); sendPosition(); }
+    const point = mapEngine.pointFromEvent(event);
+    pin.style.left = `${clamp(point.x, 2, 98)}%`;
+    pin.style.top = `${clamp(point.y, 5, 96)}%`;
+    mapEngine.drawTokens();
+    if (performance.now() - lastMoveSent > 90) { lastMoveSent = performance.now(); persistAndBroadcastPin(pin); }
   });
-  const finishDrag = () => { if (!dragging) return; dragging = false; projectPointerToMap = null; pin.classList.remove('dragging'); sendPosition(); toast(`${hero?.name || 'Personagem'} moveu-se pelo mapa`); };
+  const finishDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    pin.classList.remove('dragging');
+    persistAndBroadcastPin(pin);
+    toast(`${roster[pin.dataset.id]?.name || 'Personagem'} moveu-se pelo mapa`);
+  };
   pin.addEventListener('pointerup', finishDrag);
   pin.addEventListener('pointercancel', finishDrag);
 });
@@ -821,7 +760,7 @@ try {
       if (pin) {
         pin.style.left = `${data.x}%`;
         pin.style.top = `${data.y}%`;
-        resizeRelief.syncPins();
+        mapEngine.drawTokens();
         try { localStorage.setItem(`pin-${data.pin}`, JSON.stringify({ x: data.x, y: data.y })); } catch { /* keep received position in memory */ }
       }
     }
@@ -844,33 +783,10 @@ viewport.addEventListener('pointermove', (event) => {
   const rect = viewport.getBoundingClientRect();
   const x = (event.clientX - rect.left) / rect.width;
   const y = (event.clientY - rect.top) / rect.height;
-  viewport.style.setProperty('--map-x', `${((0.5 - x) * 10).toFixed(1)}px`);
-  viewport.style.setProperty('--map-y', `${((0.5 - y) * 8).toFixed(1)}px`);
   if (channel && Date.now() - lastCursorSent > 90) {
     lastCursorSent = Date.now();
     channel.postMessage({ type: 'cursor', id: clientId, name: selected.name, x: (x * 100).toFixed(1), y: (y * 100).toFixed(1) });
   }
-});
-viewport.addEventListener('pointerleave', () => {
-  if (document.body.classList.contains('immersive-mode')) return;
-  ['--map-x', '--map-y'].forEach((property) => viewport.style.setProperty(property, '0px'));
-});
-
-$('#immersiveBtn').addEventListener('click', async () => {
-  const enabled = document.body.classList.toggle('immersive-mode');
-  $('#immersiveBtn').classList.toggle('active', enabled);
-  toast(enabled ? 'Paralaxe de profundidade ativada' : 'Perspectiva imersiva desativada');
-  if (!enabled || !('DeviceOrientationEvent' in window)) return;
-  try {
-    if (typeof DeviceOrientationEvent.requestPermission === 'function'
-      && await DeviceOrientationEvent.requestPermission() !== 'granted') return;
-    window.addEventListener('deviceorientation', (event) => {
-      if (!document.body.classList.contains('immersive-mode')) return;
-      targetBearing = (event.gamma || 0) * 0.12;
-      targetPitch = Math.max(5, Math.min(48, 5 + (event.beta || 0) * 0.08));
-      animateCamera();
-    }, { passive: true });
-  } catch { /* pointer-based depth remains available */ }
 });
 
 $('#sessionBtn').addEventListener('click', () => toast('Sua sessão já está aberta · bom jogo!'));

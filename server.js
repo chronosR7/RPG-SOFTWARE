@@ -31,6 +31,10 @@ const server = createHttpServer((request, response) => {
   createReadStream(file).pipe(response);
 });
 
+function validCoordinate(value) { return Number.isFinite(value) && value >= 0 && value <= 100; }
+function validColor(value) { return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value); }
+function clamp(value, min, max, fallback) { return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback; }
+
 if (!production) {
   vite = await createViteServer({
     configFile: resolve(root, 'vite.config.js'),
@@ -41,7 +45,10 @@ if (!production) {
 
 const sockets = new Set();
 let campaignTrack = null;
-const campaignMap = { firesOut: [], rubble: [], tokens: {}, ambience: true, fog: false, rain: false };
+const campaignMap = {
+  firesOut: [], rubble: [], tokens: {}, monsters: [], effects: [], visibility: [], lights: [], templates: [],
+  ambience: true, fog: false, hideMonsters: true, rain: false, weather: 'none', weatherIntensity: 0.55, wind: 0.12, timeOfDay: 'day', grid: true,
+};
 const wss = new WebSocketServer({ noServer: true });
 
 function send(socket, message) {
@@ -79,6 +86,14 @@ wss.on('connection', (socket, request) => {
       broadcast({ type: 'map-state', state: campaignMap }, socket);
       return;
     }
+    if (message.type === 'map-ping') {
+      if (!socket.isMaster) return;
+      const x = Number(message.x);
+      const y = Number(message.y);
+      if (!validCoordinate(x) || !validCoordinate(y)) return;
+      broadcast({ type: 'map-ping', ping: { x, y, color: validColor(message.color) ? message.color : '#ffe0a0', sentAt: Date.now() } });
+      return;
+    }
     if (message.type === 'map-command') {
       if (!socket.isMaster) return;
       const { action } = message;
@@ -96,13 +111,78 @@ wss.on('connection', (socket, request) => {
         }
       } else if (action === 'erase' && typeof message.id === 'string') {
         campaignMap.rubble = campaignMap.rubble.filter((mark) => mark.id !== message.id);
+        campaignMap.effects = campaignMap.effects.filter((mark) => mark.id !== message.id);
       } else if (action === 'restore') {
         campaignMap.firesOut = [];
         campaignMap.rubble = [];
+        campaignMap.effects = [];
+        campaignMap.visibility = [];
+        campaignMap.lights = [];
+        campaignMap.templates = [];
+        campaignMap.monsters = [];
         campaignMap.fog = false;
+        campaignMap.hideMonsters = true;
         campaignMap.rain = false;
-      } else if (action === 'fog' || action === 'rain' || action === 'ambience') {
-        campaignMap[action] = Boolean(message.enabled);
+        campaignMap.weather = 'none';
+        campaignMap.timeOfDay = 'day';
+        campaignMap.weatherIntensity = 0.55;
+        campaignMap.wind = 0.12;
+        campaignMap.grid = true;
+        campaignMap.ambience = true;
+      } else if (action === 'fog' || action === 'set-fog') {
+        campaignMap.fog = Boolean(message.enabled);
+      } else if (action === 'set-weather') {
+        if (!['none', 'rain', 'fog'].includes(message.weather)) return;
+        campaignMap.weather = message.weather;
+        campaignMap.rain = message.weather === 'rain';
+        campaignMap.weatherIntensity = clamp(Number(message.intensity), 0.1, 1, 0.55);
+      } else if (action === 'set-wind') {
+        campaignMap.wind = clamp(Number(message.wind), -0.5, 0.5, 0.12);
+      } else if (action === 'set-time') {
+        if (!['day', 'dusk', 'night', 'blackout'].includes(message.timeOfDay)) return;
+        campaignMap.timeOfDay = message.timeOfDay;
+      } else if (action === 'set-grid') {
+        campaignMap.grid = Boolean(message.enabled);
+      } else if (action === 'visibility-stroke') {
+        if (!['reveal', 'hide'].includes(message.mode) || !Array.isArray(message.points) || !message.points.length || message.points.length > 180) return;
+        const points = message.points.map(({ x, y }) => ({ x: Number(x), y: Number(y) }));
+        if (points.some((point) => !validCoordinate(point.x) || !validCoordinate(point.y))) return;
+        campaignMap.visibility.push({ id: randomUUID(), mode: message.mode, radius: clamp(Number(message.radius), 1, 18, 5), points });
+        if (campaignMap.visibility.length > 600) campaignMap.visibility.shift();
+      } else if (action === 'clear-visibility') {
+        campaignMap.visibility = [];
+      } else if (action === 'set-hide-monsters') {
+        campaignMap.hideMonsters = Boolean(message.enabled);
+        campaignMap.monsters = campaignMap.monsters.map((monster) => ({ ...monster, hidden: campaignMap.hideMonsters }));
+      } else if (action === 'add-light') {
+        if (!validCoordinate(Number(message.x)) || !validCoordinate(Number(message.y)) || campaignMap.lights.length >= 64) return;
+        campaignMap.lights.push({ id: randomUUID(), x: Number(message.x), y: Number(message.y), radius: clamp(Number(message.radius), 1, 24, 5), color: validColor(message.color) ? message.color : '#ffc66e', kind: ['torch','spell','lantern'].includes(message.kind) ? message.kind : 'torch' });
+      } else if (action === 'remove-light' && typeof message.id === 'string') {
+        campaignMap.lights = campaignMap.lights.filter((light) => light.id !== message.id);
+      } else if (action === 'add-effect') {
+        if (!['rubble', 'scorch', 'magic', 'puddle'].includes(message.kind) || !validCoordinate(Number(message.x)) || !validCoordinate(Number(message.y))) return;
+        campaignMap.effects.push({ id: randomUUID(), kind: message.kind, x: Number(message.x), y: Number(message.y), rotation: Math.round(Math.random() * 80 - 40), color: validColor(message.color) ? message.color : null });
+        if (campaignMap.effects.length > 500) campaignMap.effects.shift();
+      } else if (action === 'add-template') {
+        if (!['circle', 'cone', 'line', 'cube'].includes(message.shape) || !['fire', 'ice', 'arcane', 'healing'].includes(message.element)) return;
+        const { x, y, end } = message;
+        if (!validCoordinate(Number(x)) || !validCoordinate(Number(y)) || !validCoordinate(Number(end?.x)) || !validCoordinate(Number(end?.y))) return;
+        campaignMap.templates.push({ id: randomUUID(), shape: message.shape, element: message.element, size: clamp(Number(message.size), 1, 16, 4), x: Number(x), y: Number(y), end: { x: Number(end.x), y: Number(end.y) } });
+        if (campaignMap.templates.length > 120) campaignMap.templates.shift();
+      } else if (action === 'clear-templates') {
+        campaignMap.templates = [];
+      } else if (action === 'add-monster') {
+        if (!validCoordinate(Number(message.x)) || !validCoordinate(Number(message.y)) || campaignMap.monsters.length >= 120) return;
+        campaignMap.monsters.push({ id: randomUUID(), x: Number(message.x), y: Number(message.y), label: String(message.label || 'Monstro').slice(0, 32), hidden: campaignMap.hideMonsters });
+      } else if (action === 'move-monster') {
+        if (typeof message.id !== 'string' || !validCoordinate(Number(message.x)) || !validCoordinate(Number(message.y))) return;
+        const monster = campaignMap.monsters.find((token) => token.id === message.id);
+        if (!monster) return;
+        monster.x = Number(message.x); monster.y = Number(message.y);
+      } else if (action === 'remove-monster' && typeof message.id === 'string') {
+        campaignMap.monsters = campaignMap.monsters.filter((monster) => monster.id !== message.id);
+      } else if (action === 'ambience') {
+        campaignMap.ambience = Boolean(message.enabled);
       } else return;
       broadcast({ type: 'map-state', state: campaignMap });
       return;
