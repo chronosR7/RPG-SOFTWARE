@@ -580,13 +580,24 @@ viewport.addEventListener('pointermove', (event) => {
     applyWorldTransform();
   }
   const rect = viewport.getBoundingClientRect();
-  viewport.style.setProperty('--map-tilt-y', `${(((event.clientX - rect.left) / rect.width - .5) * -1.3).toFixed(2)}deg`);
-  viewport.style.setProperty('--map-tilt-x', `${(((event.clientY - rect.top) / rect.height - .5) * 1.1).toFixed(2)}deg`);
+  const pointX = (event.clientX - rect.left) / rect.width;
+  const pointY = (event.clientY - rect.top) / rect.height;
+  viewport.style.setProperty('--map-tilt-y', `${((pointX - .5) * -1.3).toFixed(2)}deg`);
+  viewport.style.setProperty('--map-tilt-x', `${((pointY - .5) * 1.1).toFixed(2)}deg`);
+  viewport.style.setProperty('--light-x', `${(pointX * 100).toFixed(1)}%`);
+  viewport.style.setProperty('--light-y', `${(pointY * 100).toFixed(1)}%`);
 });
 const stopPan = (event) => { if (panPointer === event.pointerId) { panPointer = null; panStart = null; viewport.classList.remove('panning'); } };
 viewport.addEventListener('pointerup', stopPan);
 viewport.addEventListener('pointercancel', stopPan);
-viewport.addEventListener('pointerleave', () => { if (panPointer === null) { viewport.style.setProperty('--map-tilt-x', '0deg'); viewport.style.setProperty('--map-tilt-y', '0deg'); } });
+viewport.addEventListener('pointerleave', () => {
+  if (panPointer === null) {
+    viewport.style.setProperty('--map-tilt-x', '0deg');
+    viewport.style.setProperty('--map-tilt-y', '0deg');
+    viewport.style.setProperty('--light-x', '50%');
+    viewport.style.setProperty('--light-y', '45%');
+  }
+});
 viewport.addEventListener('wheel', (event) => { event.preventDefault(); setZoom(zoom + (event.deltaY < 0 ? .08 : -.08)); }, { passive: false });
 $$('.pin').forEach((pin) => {
   const hero = roster[pin.dataset.id];
