@@ -10,7 +10,6 @@ import dianaPortrait from '../assets/characters/portraits/diana.jpg';
 import sapolinoPortrait from '../assets/characters/portraits/sapolino.jpg';
 import soulrakPortrait from '../assets/characters/portraits/soulrak.jpg';
 import mestrePortrait from '../assets/characters/portraits/mestre.jpg';
-import { mountGreenestRelief } from './greenest-relief.js';
 import './mesa.css';
 
 const roster = {
@@ -281,6 +280,7 @@ function applyMapState(state) {
       pin.style.top = `${position.y}%`;
     }
   }
+  resizeRelief?.syncPins();
   if (!state.ambience && ambientContext) stopAmbientSoundscape();
   $('#ambientSoundBtn')?.classList.toggle('active', localSoundEnabled && Boolean(state.ambience));
   const burning = $$('.scene-fire').length - extinguished.size;
@@ -529,7 +529,23 @@ $('#cycleHero').addEventListener('click', () => {
 
 if (!isMaster) $('#scenarioTools')?.remove();
 const mapWorld = $('#mapWorld');
-const resizeRelief = mountGreenestRelief({ canvas: document.querySelector('#map3dCanvas'), mapArt: document.querySelector('.map-art'), mapWorld, viewport });
+const pins = $$('.pin');
+let reliefController = null;
+let requestedLightingPreset = 1;
+const resizeRelief = () => reliefController?.();
+Object.assign(resizeRelief, {
+  syncPins: () => reliefController?.syncPins(),
+  getLightingPreset: () => reliefController?.getLightingPreset() ?? requestedLightingPreset,
+  setLightingPreset: (index) => {
+    requestedLightingPreset = (index + 4) % 4;
+    reliefController?.setLightingPreset(requestedLightingPreset);
+    return requestedLightingPreset;
+  },
+});
+import('./greenest-relief.js').then(({ mountGreenestRelief }) => {
+  reliefController = mountGreenestRelief({ canvas: document.querySelector('#map3dCanvas'), mapArt: document.querySelector('.map-art'), mapWorld, viewport, pins });
+  reliefController.setLightingPreset(requestedLightingPreset);
+}).catch((error) => console.warn('Greenest relief module unavailable; keeping the illustrated map.', error));
 let zoom = 1;
 let targetZoom = 1;
 let panX = 0;
@@ -647,6 +663,14 @@ document.addEventListener('webkitfullscreenchange', syncMapFullscreen);
 $('#zoomIn').addEventListener('click', () => setZoom(targetZoom + 0.15));
 $('#zoomOut').addEventListener('click', () => setZoom(targetZoom - 0.15));
 $('#fullscreenBtn').addEventListener('click', toggleMapFullscreen);
+$('#lightingToggle').addEventListener('click', (event) => {
+  const index = (resizeRelief.getLightingPreset() + 1) % 4;
+  const label = resizeRelief.setLightingPreset(index);
+  const names = ['Amanhecer', 'Meio-dia', 'Entardecer', 'Noite'];
+  event.currentTarget.title = `Luz do mapa: ${names[label]}`;
+  event.currentTarget.setAttribute('aria-label', event.currentTarget.title);
+  toast(`Luz do mapa · ${names[label]}`);
+});
 $('#compassReset').addEventListener('click', () => {
   targetBearing = 0;
   targetPitch = 5;
@@ -735,7 +759,7 @@ viewport.addEventListener('pointerleave', () => {
   }
 });
 viewport.addEventListener('wheel', (event) => { event.preventDefault(); setZoom(zoom + (event.deltaY < 0 ? .08 : -.08)); }, { passive: false });
-$$('.pin').forEach((pin) => {
+pins.forEach((pin) => {
   const hero = roster[pin.dataset.id];
   if (hero) { $('.pin-avatar', pin).src = hero.portrait; $('.pin-avatar', pin).alt = `Pin de ${hero.name}`; $('.pin-name', pin).textContent = hero.name; }
   let dragging = false, lastMoveSent = 0;
@@ -756,6 +780,7 @@ $$('.pin').forEach((pin) => {
     const point = projectPointerToMap(event.clientX, event.clientY);
     pin.style.left = `${Math.max(2, Math.min(98, point.x))}%`;
     pin.style.top = `${Math.max(5, Math.min(96, point.y))}%`;
+    resizeRelief.syncPins();
     if (performance.now() - lastMoveSent > 90) { lastMoveSent = performance.now(); sendPosition(); }
   });
   const finishDrag = () => { if (!dragging) return; dragging = false; projectPointerToMap = null; pin.classList.remove('dragging'); sendPosition(); toast(`${hero?.name || 'Personagem'} moveu-se pelo mapa`); };
@@ -796,6 +821,7 @@ try {
       if (pin) {
         pin.style.left = `${data.x}%`;
         pin.style.top = `${data.y}%`;
+        resizeRelief.syncPins();
         try { localStorage.setItem(`pin-${data.pin}`, JSON.stringify({ x: data.x, y: data.y })); } catch { /* keep received position in memory */ }
       }
     }
